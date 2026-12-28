@@ -85,6 +85,75 @@ test('normalizeVmServiceUri handles http, ws and DevTools URLs', () => {
   assert.equal(normalizeVmServiceUri('http://127.0.0.1:<port>/token=/'), null)
 })
 
+test('normalizeVmServiceUri accepts only this machine', () => {
+  assert.equal(normalizeVmServiceUri('http://localhost:54321/t=/'), 'ws://localhost:54321/t=/ws')
+  assert.equal(normalizeVmServiceUri('http://[::1]:54321/t=/'), 'ws://[::1]:54321/t=/ws')
+  for (const url of [
+    'http://192.168.0.10:54321/t=/',
+    'ws://example.com:54321/t=/ws',
+    'http://0.0.0.0:54321/t=/',
+    'http://127.0.0.1.example.com:54321/t=/',
+    'http://localhost.example.com:54321/t=/',
+    'http://127.0.0.1@example.com:54321/t=/',
+    'http://[::ffff:192.168.0.10]:54321/t=/',
+    'http://127.0.0.1:9100/?uri=http://example.com:54321/t=/'
+  ]) {
+    assert.equal(normalizeVmServiceUri(url), null, url)
+  }
+})
+
+test('VmServiceInspectorClient refuses a remote URL before opening a socket', async () => {
+  let opened = 0
+  const client = new VmServiceInspectorClient({}, () => {
+    opened++
+    return new FakeVmSocket(() => ({}))
+  })
+  await assert.rejects(client.connect('ws://example.com:54321/t=/ws'))
+  assert.equal(opened, 0)
+})
+
+test('VmServiceInspectorClient follows the new isolate after a hot restart', async () => {
+  let socket!: FakeVmSocket
+  let isolate = 'isolates/1'
+  let inspectorReady = true
+  const modes: boolean[] = []
+  const client = new VmServiceInspectorClient({ onInspectModeChanged: (on) => modes.push(on) }, () => {
+    socket = new FakeVmSocket((method) => {
+      if (method === 'getVM') return { isolates: [{ id: isolate, name: 'main' }] }
+      if (method === 'getIsolate') {
+        return { id: isolate, extensionRPCs: inspectorReady ? ['ext.flutter.inspector.show'] : [] }
+      }
+      return {}
+    })
+    return socket
+  })
+  const settle = () => new Promise((resolve) => setTimeout(resolve, 10))
+  await client.connect('ws://127.0.0.1:54321/t=/ws')
+  await client.setInspectMode(true)
+
+  isolate = 'isolates/2'
+  inspectorReady = false
+  socket.pushStreamEvent('Isolate', { kind: 'IsolateRunnable' })
+  await settle()
+  inspectorReady = true
+  socket.pushStreamEvent('Isolate', { kind: 'ServiceExtensionAdded', extensionRPC: 'ext.flutter.inspector.show' })
+  await settle()
+
+  assert.equal(client.isInspecting, false)
+  assert.deepEqual(modes, [false])
+  await client.setInspectMode(true)
+  assert.equal(socket.sent.at(-1)?.params.isolateId, 'isolates/2')
+  client.disconnect(false)
+})
+
+test('formatFlutterFeedbackMarkdown drops terminal control characters', () => {
+  const md = formatFlutterFeedbackMarkdown([
+    { id: '1', widgetName: 'Text', widgetPath: [], intent: 'change', feedback: 'a\nb', textPreview: 'x\u001b[201~\r\u0003y', createdAt: 1 }
+  ])
+  assert.equal(md.includes('"x[201~y"'), true)
+  assert.equal(md.includes('a\nb'), true)
+})
+
 test('extractVmServiceUriFromTerminal picks the latest flutter run URI with ANSI stripped', () => {
   const output = [
     '\u001b[32mA Dart VM Service on iPhone 15 is available at: http://127.0.0.1:50001/old=/\u001b[0m',
@@ -221,7 +290,7 @@ test('VmServiceInspectorClient connects, enables inspect mode and deduplicates w
 
 test('formatFlutterFeedbackMarkdown builds structured markdown with shortened paths', () => {
   assert.equal(
-    shortenFilePath('file:///Users/dev/app/lib/features/home/page.dart', '/Users/dev/app'),
+    shortenFilePath('file:///work/app/lib/features/home/page.dart', '/work/app'),
     'lib/features/home/page.dart'
   )
 
@@ -230,7 +299,7 @@ test('formatFlutterFeedbackMarkdown builds structured markdown with shortened pa
       {
         id: '1',
         widgetName: 'FilledButton',
-        location: { file: 'file:///Users/dev/app/lib/features/home/page.dart', line: 42, column: 8 },
+        location: { file: 'file:///work/app/lib/features/home/page.dart', line: 42, column: 8 },
         textPreview: 'Book now',
         widgetPath: ['HomePage', 'FilledButton'],
         intent: 'change',
@@ -238,7 +307,7 @@ test('formatFlutterFeedbackMarkdown builds structured markdown with shortened pa
         createdAt: 1
       }
     ],
-    '/Users/dev/app'
+    '/work/app'
   )
 
   assert.equal(md.includes('## Flutter Design Feedback'), true)

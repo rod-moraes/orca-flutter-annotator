@@ -55,5 +55,7 @@ export function formatFlutterFeedbackMarkdown(
     lines.push('')
   })
 
-  return lines.join('\n').trim()
+  // Widget text comes from the app: without this, an escape sequence in it would reach the terminal.
+  // eslint-disable-next-line no-control-regex
+  return lines.join('\n').replace(/[\u0000-\u0008\u000b-\u001f\u007f-\u009f]/g, '').trim()
 }

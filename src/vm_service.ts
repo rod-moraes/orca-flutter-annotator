@@ -2,6 +2,7 @@
 import type { ParentWidgetCandidate, WidgetLocation } from './protocol'
 
 const INSPECTOR_GROUP = 'orca-flutter-annotator'
+const FLUTTER_TOOL_TIMEOUT_MS = 60_000
 // eslint-disable-next-line no-control-regex
 const ANSI_ESCAPE = /\u001b\[[0-9;?]*[ -/]*[@-~]/g
 
@@ -28,10 +29,17 @@ export type WebSocketFactory = (url: string) => WebSocketLike
 export interface VmServiceClientCallbacks {
   onWidgetSelected?: (info: SelectedWidgetInfo) => void
   onInspectModeChanged?: (enabled: boolean) => void
+  /** `flutter run` announced or withdrew its hot reload / hot restart services. */
+  onServicesChanged?: () => void
   onDisconnected?: (reason?: string) => void
 }
 
-/** Converts any URL from `flutter run` or DevTools output into a Dart VM Service WebSocket URI. */
+const LOCAL_HOSTS = new Set(['127.0.0.1', 'localhost', '[::1]'])
+
+/**
+ * Converts any URL from `flutter run` or DevTools output into a Dart VM Service WebSocket URI.
+ * Returns null for a host other than this machine: the VM Service runs code in the app.
+ */
 export function normalizeVmServiceUri(raw: string): string | null {
   const trimmed = raw.trim().replace(/[),.;]+$/, '')
   if (!trimmed) return null
@@ -56,7 +64,7 @@ export function normalizeVmServiceUri(raw: string): string | null {
   } else if (parsed.protocol !== 'ws:' && parsed.protocol !== 'wss:') {
     return null
   }
-  if (!parsed.port || parsed.hostname === '127.0.0.0') {
+  if (!parsed.port || !LOCAL_HOSTS.has(parsed.hostname)) {
     return null
   }
 
@@ -170,6 +178,8 @@ export class VmServiceInspectorClient {
   private lastSelectionKey: string | null = null
   private lastSelectionAt = 0
   private projectRoot: string | null = null
+  /** Services other VM clients registered (`hotRestart` -> `s1.hotRestart`); `flutter run` is one. */
+  private services = new Map<string, string>()
 
   private readonly createSocket: WebSocketFactory
   private readonly callbacks: VmServiceClientCallbacks
@@ -202,10 +212,18 @@ export class VmServiceInspectorClient {
     return this.inspecting
   }
 
+  get canHotReload(): boolean {
+    return this.isConnected && this.services.has('reloadSources')
+  }
+
+  get canHotRestart(): boolean {
+    return this.isConnected && this.services.has('hotRestart')
+  }
+
   async connect(rawUrl: string, options: { projectRoot?: string | null; timeoutMs?: number } = {}): Promise<void> {
     const wsUrl = normalizeVmServiceUri(rawUrl)
     if (!wsUrl) {
-      throw new Error('Invalid Dart VM Service URL')
+      throw new Error('Invalid or non-local Dart VM Service URL')
     }
 
     this.disconnect(false)
@@ -293,6 +311,7 @@ export class VmServiceInspectorClient {
     this.connectedUrl = null
     this.inspecting = false
     this.lastSelectionKey = null
+    this.services.clear()
 
     if (socket) {
       socket.removeEventListener('message', this.handleMessage)
@@ -321,10 +340,21 @@ export class VmServiceInspectorClient {
     return this.inspecting
   }
 
+  /** Asks the attached `flutter run` to recompile and reload; the VM alone cannot compile Dart sources. */
   async hotReload(): Promise<void> {
-    const isolateId = this.requireIsolateId()
-    await this.callRpc('reloadSources', { isolateId }).catch(() => undefined)
-    await this.callRpc('ext.flutter.reassemble', { isolateId })
+    await this.callFlutterTool('reloadSources', { isolateId: this.requireIsolateId() })
+  }
+
+  async hotRestart(): Promise<void> {
+    await this.callFlutterTool('hotRestart', {})
+  }
+
+  private async callFlutterTool(service: string, params: Record<string, unknown>): Promise<void> {
+    const method = this.services.get(service)
+    if (!method) {
+      throw new Error('No `flutter run` is attached to this VM Service')
+    }
+    await this.callRpc(method, params, FLUTTER_TOOL_TIMEOUT_MS)
   }
 
   async fetchSelectedWidget(fallbackLocation?: WidgetLocation): Promise<SelectedWidgetInfo | null> {
@@ -502,8 +532,7 @@ export class VmServiceInspectorClient {
       }
       const rpcs = isolate?.extensionRPCs ?? []
       if (rpcs.includes('ext.flutter.inspector.show')) {
-        this.isolateId = isolate.id ?? ref.id
-        this.isolateName = isolate.name ?? ref.name ?? 'main'
+        this.useIsolate(isolate.id ?? ref.id, isolate.name ?? ref.name ?? 'main')
         return
       }
     }
@@ -511,8 +540,19 @@ export class VmServiceInspectorClient {
     throw new Error('Flutter Widget Inspector not found (make sure the app runs in debug mode)')
   }
 
+  /** Hot restart replaces the isolate, and the new one starts with inspect mode off. */
+  private useIsolate(id: string, name: string): void {
+    const replaced = this.isolateId !== null && this.isolateId !== id
+    this.isolateId = id
+    this.isolateName = name
+    if (replaced && this.inspecting) {
+      this.inspecting = false
+      this.callbacks.onInspectModeChanged?.(false)
+    }
+  }
+
   private async subscribeStreams(): Promise<void> {
-    for (const streamId of ['Debug', 'Extension', 'Isolate', 'ToolEvent']) {
+    for (const streamId of ['Debug', 'Extension', 'Isolate', 'ToolEvent', 'Service']) {
       await this.callRpc('streamListen', { streamId }).catch(() => undefined)
     }
   }
@@ -612,7 +652,20 @@ export class VmServiceInspectorClient {
       return
     }
 
-    if (streamId === 'Isolate' && (kind === 'IsolateRunnable' || kind === 'IsolateReload')) {
+    if (streamId === 'Service') {
+      if (typeof ev.service !== 'string' || typeof ev.method !== 'string') return
+      if (kind === 'ServiceRegistered') {
+        this.services.set(ev.service, ev.method)
+      } else if (kind === 'ServiceUnregistered' && this.services.get(ev.service) === ev.method) {
+        this.services.delete(ev.service)
+      }
+      this.callbacks.onServicesChanged?.()
+      return
+    }
+
+    // After a hot restart the new isolate is runnable before Flutter registers the inspector.
+    const inspectorAdded = kind === 'ServiceExtensionAdded' && ev.extensionRPC === 'ext.flutter.inspector.show'
+    if (streamId === 'Isolate' && (kind === 'IsolateRunnable' || kind === 'IsolateReload' || inspectorAdded)) {
       void this.attachFlutterIsolate()
         .then(() => (this.projectRoot ? this.registerPubRootDirectory(this.projectRoot) : undefined))
         .catch(() => undefined)
